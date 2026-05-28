@@ -1,0 +1,124 @@
+# =============================================================================
+# SGCQ Voice Biometrics — docker-compose
+# =============================================================================
+# Stack local para desarrollo. Producción usa Kubernetes (ver deployment/kubernetes).
+#
+#   - postgres : base de datos con extensión pgcrypto
+#   - redis    : challenges + rate-limit
+#   - mlflow   : registry de modelos (versionado + blue/green)
+#   - api      : el servicio FastAPI
+#   - otel-collector + tempo + prometheus + grafana : observabilidad
+#
+# Levantar:    docker compose up --build
+# Migrar BD:   docker compose run --rm api alembic upgrade head
+# Logs:        docker compose logs -f api
+# =============================================================================
+
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: sgcq
+      POSTGRES_PASSWORD: sgcq_local_only
+      POSTGRES_DB: sgcq_voice
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./postgres-init.sql:/docker-entrypoint-initdb.d/00-init.sql:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sgcq -d sgcq_voice"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --requirepass sgcq_redis_local --maxmemory 256mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "sgcq_redis_local", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.16.2
+    command: >
+      mlflow server
+      --host 0.0.0.0
+      --backend-store-uri postgresql+psycopg2://sgcq:sgcq_local_only@postgres/sgcq_voice
+      --artifacts-destination /mlflow/artifacts
+      --serve-artifacts
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "5000:5000"
+    volumes:
+      - mlflow_artifacts:/mlflow/artifacts
+
+  api:
+    build:
+      context: ..
+      dockerfile: deployment/Dockerfile
+    environment:
+      SGCQ_ENVIRONMENT: development
+      SGCQ_LOG_LEVEL: DEBUG
+      SGCQ_DATABASE_URL: postgresql+asyncpg://sgcq:sgcq_local_only@postgres:5432/sgcq_voice
+      SGCQ_REDIS_URL: redis://:sgcq_redis_local@redis:6379/0
+      SGCQ_MODEL_REGISTRY_URI: http://mlflow:5000
+      SGCQ_REQUIRE_MTLS: "false"   # dev only
+      SGCQ_JWT_SECRET: dev-jwt-secret-do-not-use-in-prod
+      SGCQ_LOCAL_MASTER_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      SGCQ_AUDIT_SIGNING_KEY: dev-audit-signing-key
+      SGCQ_KMS_PROVIDER: local
+      SGCQ_TRACING_ENABLED: "true"
+      SGCQ_OTLP_ENDPOINT: http://otel-collector:4317
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
+    volumes:
+      - models_cache:/models_cache
+
+  # ----- Observability -----
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.110.0
+    command: ["--config=/etc/otel-config.yaml"]
+    volumes:
+      - ./otel-config.yaml:/etc/otel-config.yaml:ro
+    ports:
+      - "4317:4317"
+
+  prometheus:
+    image: prom/prometheus:v2.55.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: sgcq_grafana
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+
+volumes:
+  pg_data:
+  mlflow_artifacts:
+  models_cache:
+  grafana_data:
